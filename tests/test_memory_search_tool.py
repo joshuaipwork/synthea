@@ -74,7 +74,7 @@ def tool_call(name: str, call_id: str, **args) -> dict:
 class TestSearchUserMemories:
     """The lookup behind the tool: same store, same shape as the injection."""
 
-    async def test_searches_the_given_user_with_a_top_k_cap(
+    async def test_searches_the_given_user_and_caps_the_results(
         self, memory_module, fake_memory_client,
     ):
         fake_memory_client.results = [
@@ -85,15 +85,36 @@ class TestSearchUserMemories:
             query="what is the cat called", user_id="42", model_name="test-model",
         )
 
+        # more candidates are fetched than are kept, so dedupe has something
+        # to work with
         assert fake_memory_client.searches == [
             {
                 "query": "what is the cat called",
                 "filters": {"user_id": "42"},
-                "top_k": memory_module.SEARCH_TOP_K,
+                "top_k": memory_module.SEARCH_FETCH_K,
             },
         ]
         # ids come back with the facts: /delete_memory needs them
         assert found == "- the user has a cat called Biscuit (id: abc)"
+
+    async def test_near_duplicate_matches_are_collapsed(
+        self, memory_module, fake_memory_client,
+    ):
+        """Two copies of the same fact must not occupy two result slots."""
+        fake_memory_client.results = [
+            {"id": "abc", "memory": "the user has a cat called Biscuit"},
+            {"id": "def", "memory": "user's cat is called Biscuit"},
+            {"id": "ghi", "memory": "the user works night shifts"},
+        ]
+
+        found = await memory_module.search_user_memories(
+            query="cats", user_id="42", model_name="test-model",
+        )
+
+        assert "Biscuit" in found
+        # only the best-scoring copy of the cat fact survives
+        assert found.count("Biscuit") == 1
+        assert "night shifts" in found
 
     async def test_says_so_when_nothing_matched(
         self, memory_module, fake_memory_client,

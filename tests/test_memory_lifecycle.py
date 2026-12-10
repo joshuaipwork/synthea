@@ -104,3 +104,57 @@ class TestIngestionScope:
 
         assert store.added == []
         assert result == {"results": []}
+
+
+# ---------------------------------------------------------------------------
+# retrieval: dedupe and cap what gets injected into the prompt
+# ---------------------------------------------------------------------------
+
+class TestRetrievalDedupe:
+    async def test_injection_collapses_token_duplicates(self, memory, monkeypatch):
+        class FakeClient:
+            async def search(self, *, query, filters, top_k):
+                return {"results": [
+                    {"id": "a", "memory": "the user has a cat called Biscuit"},
+                    {"id": "b", "memory": "user's cat is called Biscuit"},
+                ]}
+
+        monkeypatch.setattr(memory, "_get_memory", lambda model_name: FakeClient())
+
+        injected = await memory.retrieve_relevant_memories(
+            [turn("tell me about my cat")], "test-model",
+        )
+
+        assert injected == "- the user has a cat called Biscuit"
+
+    async def test_injection_caps_at_the_keep_limit(self, memory, monkeypatch):
+        # deliberately unrelated sentences: the retrieval dedupe must not
+        # collapse them, so the cap is what limits the listing
+        facts = [
+            "user works as a nurse",
+            "user owns a cat called Biscuit",
+            "user prefers dark mode",
+            "user grew up in Poland",
+            "user plays the guitar",
+            "user drinks black coffee",
+            "user runs marathons",
+            "user speaks three languages",
+            "user collects vintage maps",
+        ]
+
+        class FakeClient:
+            async def search(self, *, query, filters, top_k):
+                return {
+                    "results": [
+                        {"id": f"m{i}", "memory": fact}
+                        for i, fact in enumerate(facts)
+                    ],
+                }
+
+        monkeypatch.setattr(memory, "_get_memory", lambda model_name: FakeClient())
+
+        injected = await memory.retrieve_relevant_memories(
+            [turn("what should i cook")], "test-model",
+        )
+
+        assert len(injected.splitlines()) == memory.bot_config.memory_context_keep_k

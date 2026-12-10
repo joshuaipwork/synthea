@@ -61,6 +61,18 @@ class Config:
             "embeddings_model", "text-embedding-3-small",
         )
 
+        # memory retrieval: how much of a user's memory the prompt injection
+        # may carry
+        self.memory_context_fetch_k: int = loaded_file.get(
+            "memory_context_fetch_k", 10,
+        )
+        self.memory_context_keep_k: int = loaded_file.get(
+            "memory_context_keep_k", 5,
+        )
+        self.memory_context_max_chars: int = loaded_file.get(
+            "memory_context_max_chars", 4000,
+        )
+
         # images sent as input to the model: anything covering more pixels
         # than this is downscaled first (see downscale_image); set it to 0 to
         # forward images untouched, whatever their size

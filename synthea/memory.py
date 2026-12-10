@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import os
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -143,9 +144,53 @@ async def wait_for_pending_memory_saves(timeout: float | None = None) -> bool:
     return not still_pending
 
 
-# how many stored memories one lookup brings back: enough for a targeted
-# question without dumping a user's whole history into the prompt
-SEARCH_TOP_K: int = 5
+# how many candidates one lookup fetches before dedupe/cap, and how many
+# distinct memories survive into the result: enough for a targeted question
+# without dumping a user's whole history into the prompt
+SEARCH_FETCH_K: int = bot_config.memory_context_fetch_k
+SEARCH_KEEP_K: int = bot_config.memory_context_keep_k
+
+# memories whose token sets overlap this much are considered the same fact
+# for retrieval purposes; cheap enough to run on the hot path
+RETRIEVAL_DEDUPE_SIMILARITY = 0.8
+
+
+def _token_set(text: str) -> set[str]:
+    # single characters are skipped: they carry no meaning ("user's" would
+    # otherwise contribute a stray "s") and would drag down the overlap score
+    return set(re.findall(r"[a-z0-9]{2,}", text.lower()))
+
+
+def _token_overlap(a: set[str], b: set[str]) -> float:
+    """Fraction of the smaller token set found in the other.
+
+    Containment rather than Jaccard on purpose: paraphrases usually differ by
+    a handful of filler words, so the shorter memory is nearly a subset of the
+    longer one, while Jaccard punishes that length difference.
+    """
+    if not a or not b:
+        return 0.0
+    return len(a & b) / min(len(a), len(b))
+
+
+def dedupe_memories(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Removes token-overlap duplicates, keeping the first of each cluster.
+
+    Search results arrive ranked by score, so the first occurrence is the
+    best-scoring one.
+    """
+    kept: list[dict[str, Any]] = []
+    kept_tokens: list[set[str]] = []
+    for item in items:
+        tokens = _token_set(str(item.get("memory", "")))
+        if any(
+            _token_overlap(tokens, existing) >= RETRIEVAL_DEDUPE_SIMILARITY
+            for existing in kept_tokens
+        ):
+            continue
+        kept.append(item)
+        kept_tokens.append(tokens)
+    return kept
 
 
 def format_memories(
@@ -176,10 +221,10 @@ async def search_user_memories(query: str, user_id: str, model_name: str) -> str
     """
     memory = _get_memory(model_name)
     found = await memory.search(
-        query=query, filters={"user_id": user_id}, top_k=SEARCH_TOP_K,
+        query=query, filters={"user_id": user_id}, top_k=SEARCH_FETCH_K,
     )
 
-    results = found.get("results", [])
+    results = dedupe_memories(found.get("results", []))[:SEARCH_KEEP_K]
     if not results:
         return "No stored memories matched that search."
     return format_memories(results, with_ids=True)
@@ -202,10 +247,24 @@ async def retrieve_relevant_memories(
 
     # retrieve the memories from the last user
     relevant_memories = await memory.search(
-        query=user_content, filters={"user_id": user_id}, top_k=SEARCH_TOP_K,
+        query=user_content, filters={"user_id": user_id}, top_k=SEARCH_FETCH_K,
     )
 
-    return format_memories(relevant_memories.get("results", []))
+    results = dedupe_memories(relevant_memories.get("results", []))
+    return _format_within_budget(results[:SEARCH_KEEP_K])
+
+
+def _format_within_budget(items: list[dict[str, Any]]) -> str:
+    """Bullet list capped at the configured character budget."""
+    lines: list[str] = []
+    used = 0
+    for item in items:
+        line = f"- {item['memory']}"
+        if used + len(line) > bot_config.memory_context_max_chars:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    return "\n".join(lines)
 
 
 EXTRACTION_PROMPT = """Here is a message submitted by a user to a chatbot. Extract relevant long-term factual information about the user, which will be made available as context to future chat sessions.

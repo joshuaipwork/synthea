@@ -40,6 +40,14 @@ embeddings_base_url: "https://embeddings.example.com/v1"
 # Optional - defaults to "text-embedding-3-small".
 embeddings_model: "text-embedding-3-small"
 
+### memory retrieval
+# Retrieval: this many candidates are fetched per lookup, at most keep_k of
+# them (after dedupe) are injected into the prompt, within the character
+# budget. Optional - defaults to 10 / 5 / 4000.
+memory_context_fetch_k: 10
+memory_context_keep_k: 5
+memory_context_max_chars: 4000
+
 ### langfuse observability (all three must be set to enable)
 # Leave empty to disable langfuse tracing.
 langfuse_url: ""
