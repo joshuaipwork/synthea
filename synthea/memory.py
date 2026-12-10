@@ -1,5 +1,8 @@
 import asyncio
+import hashlib
 import os
+import sqlite3
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from langchain_core.messages import BaseMessage, HumanMessage
@@ -205,37 +208,129 @@ async def retrieve_relevant_memories(
     return format_memories(relevant_memories.get("results", []))
 
 
-async def add_memories(messages: list[BaseMessage], model_name: str) -> str:
-    """From a list of messages, save information to a list of memories about the last user
-    from their own messages.
-    """
-    memory = _get_memory(model_name)
-
-    # filter the messages down to only human messages to avoid stuffing the context
-    user_turns = [msg for msg in messages if isinstance(msg, HumanMessage)]
-
-    # get the user id from the last user
-    user_id = user_turns[-1].name
-
-    # filter the messages down to only the messages from the last user
-    user_messages = [
-        {"role": "user", "content": extract_text(turn.content)}
-        for turn in user_turns
-        if turn.name == user_id
-    ]
-
-    memories = await memory.add(
-        user_messages,
-        user_id=user_id,
-        prompt="""Here is a message submitted by a user to a chatbot. Extract relevant long-term factual information about the user, which will be made available as context to future chat sessions.
+EXTRACTION_PROMPT = """Here is a message submitted by a user to a chatbot. Extract relevant long-term factual information about the user, which will be made available as context to future chat sessions.
 
 Guidance:
 - Disregard information the user provides about other AI assistants such as Syn or other system users.
 - Focus on information which is likely to be stable about the user: the mere fact that the user asked a particular question is unlikely to be useful. If in doubt, make the call based on whether the information may be useful context even in unrelated topics of conversation.
-- Information to remember may include the user's possessions, preferences, job/hobbies, personal context, aspirations, etc.""",
+- Information to remember may include the user's possessions, preferences, job/hobbies, personal context, aspirations, etc."""
+
+
+# ---------------------------------------------------------------------------
+# processed-message ledger
+#
+# A tiny SQLite record of which discord messages have already been extracted
+# into memories. The reply chain a request is compiled from contains earlier
+# turns that were already ingested on previous invocations, and a regenerated
+# response repeats its trigger message - without this record both would run
+# the same turns through mem0 again, which is a leading source of duplicate
+# memories.
+# ---------------------------------------------------------------------------
+
+LEDGER_DB_PATH = "./chroma_db/memory_state.db"
+
+# ledger rows older than this are pruned on every maintenance run; a message
+# is never re-processed after this long anyway (reply chains die sooner)
+LEDGER_RETENTION_DAYS = 30
+
+
+def _ledger() -> sqlite3.Connection:
+    conn = sqlite3.connect(LEDGER_DB_PATH)
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS processed_messages (
+            message_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            processed_at TEXT NOT NULL
+        )""",
+    )
+    return conn
+
+
+def _was_processed(message_id: str, content_hash: str) -> bool:
+    """Whether this exact message content was already ingested.
+
+    A row for the same message id with a *different* content hash means the
+    user edited the message, which counts as new content and is processed
+    again (the original extraction staying behind is the lesser evil versus
+    silently dropping the edit).
+    """
+    with _ledger() as conn:
+        row = conn.execute(
+            "SELECT content_hash FROM processed_messages WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+    return row is not None and row[0] == content_hash
+
+
+def _mark_processed(message_id: str, user_id: str, content_hash: str) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    with _ledger() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO processed_messages
+               (message_id, user_id, content_hash, processed_at)
+               VALUES (?, ?, ?, ?)""",
+            (message_id, user_id, content_hash, now),
+        )
+
+
+def _prune_ledger() -> int:
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(days=LEDGER_RETENTION_DAYS)
+    ).isoformat()
+    with _ledger() as conn:
+        cursor = conn.execute(
+            "DELETE FROM processed_messages WHERE processed_at < ?", (cutoff,),
+        )
+        return cursor.rowcount
+
+
+async def add_memories(messages: list[BaseMessage], model_name: str) -> dict:
+    """Extract and store memories from the newest user turn of ``messages``.
+
+    Only the last human message is sent to mem0: the reply chain this list
+    comes from contains earlier turns that were already extracted from when
+    they were the newest turn, and re-extracting them is a leading source of
+    duplicate memories. A processed-message ledger additionally guarantees a
+    message is only ever ingested once, even across regenerations of the same
+    reply chain.
+    """
+    memory = _get_memory(model_name)
+
+    # only the newest user turn is a candidate for extraction
+    user_turns = [msg for msg in messages if isinstance(msg, HumanMessage)]
+    if not user_turns:
+        return {"results": []}
+    turn = user_turns[-1]
+    user_id = turn.name
+
+    text = extract_text(turn.content).strip()
+    if not text:
+        return {"results": []}
+
+    # messages compiled by the context manager carry their discord id; fall
+    # back to a content-derived key if one is somehow missing
+    message_id = str(turn.id) if turn.id else hashlib.sha256(
+        f"{user_id}\n{text}".encode("utf-8"),
+    ).hexdigest()
+    content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    if _was_processed(message_id, content_hash):
+        inference_logger.info(
+            "Skipping memory extraction for already-processed message %s",
+            message_id,
+        )
+        return {"results": [], "skipped": "already_processed"}
+
+    result = await memory.add(
+        [{"role": "user", "content": text}],
+        user_id=user_id,
+        metadata={"source": "auto"},
+        prompt=EXTRACTION_PROMPT,
     )
 
-    return memories
+    _mark_processed(message_id, user_id, content_hash)
+    return result
 
 
 def extract_text(content) -> str:

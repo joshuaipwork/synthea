@@ -53,12 +53,16 @@ class DiscordMetadata:
 
     guild_id: int | None
     user_id: int
+    # the discord message that triggered generation, for identity tracking
+    # (memory ingestion skips messages it has already processed)
+    message_id: int | None = None
 
     def __init__(self, message: discord.Message):
         self.guild_id = None
         if message.guild:
             self.guild_id = message.guild.id
         self.user_id = message.author.id
+        self.message_id = getattr(message, "id", None)
 
 
 # Extensions we know are text/code even if the reported content_type is wrong or missing.
@@ -354,13 +358,19 @@ class ContextManager:
                     # text attachment content -- user prefix is already baked in above
                     content.append(entry)
 
+            # every compiled message carries its discord id: memory ingestion
+            # keys off it to never extract the same message twice
             if message.author.id == self.bot_user_id:
                 chat_history.messages.insert(
-                    0, AIMessage(content=content, name=str(user_id)),
+                    0, AIMessage(
+                        content=content, name=str(user_id), id=str(message.id),
+                    ),
                 )
             else:
                 chat_history.messages.insert(
-                    0, HumanMessage(content=content, name=str(user_id)),
+                    0, HumanMessage(
+                        content=content, name=str(user_id), id=str(message.id),
+                    ),
                 )
 
             token_count += added_tokens
